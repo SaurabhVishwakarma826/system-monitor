@@ -1,0 +1,188 @@
+# Local development stack for the health monitor.
+#
+#   cd local && docker compose up -d --build
+#   ./inject-failures.sh list
+#
+# Timings here are deliberately compressed so a "3 minute outage" plays
+# out in about 20 seconds. Production defaults (60s tick / 300s grace /
+# 15m,1h,6h ladder) live in deploy/, not here. Every value below is the
+# same env var the cluster uses -- nothing is hardcoded differently.
+#
+# Ports on the host:
+#   8080  hb-ingest
+#   8025  MailHog web UI  <- captured alert emails land here
+#   55432 Postgres        <- 55432 to avoid clashing with a local pg
+#
+# Nothing in this file contains a real secret. The token is an obvious
+# dev placeholder and is overridable via local/.env (see .env.example).
+#
+# Runtime pinning: this repo's dev box has Docker's default-runtime set to
+# "nvidia" while nvidia-container-runtime is not installed, which makes
+# every container fail to start. Each service therefore pins
+# runtime: ${DOCKER_RUNTIME:-runc}. runc is the standard default
+# everywhere else, so this is a no-op on a normal host; set
+# DOCKER_RUNTIME=nvidia if you ever need the GPU runtime here.
+
+name: health-monitor-local
+
+services:
+
+  # Throwaway Postgres, NOT the real one.
+  #
+  # This deliberately does not point at 192.168.1.124/production_clone,
+  # for two reasons: the failure-injection suite has to stop and start
+  # Postgres, which you cannot do to a shared database, and it writes
+  # test heartbeats that should not land in a real table. The migration
+  # applied here is the identical file that gets applied there.
+  postgres:
+    runtime: ${DOCKER_RUNTIME:-runc}
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hb
+      POSTGRES_PASSWORD: hb-local-dev
+      POSTGRES_DB: hb
+    ports:
+      - "55432:5432"
+    healthcheck:
+      # -U/-d matter: the default pg_isready probe passes before the
+      # named database exists, which would race the migration.
+      test: ["CMD-SHELL", "pg_isready -U hb -d hb"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      # Local data is disposable; this makes `down` a real reset and
+      # keeps the failure-injection runs from inheriting old state.
+      - /var/lib/postgresql/data
+
+  migrate:
+    runtime: ${DOCKER_RUNTIME:-runc}
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ../db/migrations:/migrations:ro
+    environment:
+      PGPASSWORD: hb-local-dev
+    # Applies every *.up.sql in order. Idempotent: the migrations use
+    # IF NOT EXISTS, so re-running is safe.
+    command: >
+      sh -c 'set -e;
+             for f in $$(ls /migrations/*.up.sql | sort); do
+               echo "applying $$f";
+               psql -h postgres -U hb -d hb -v ON_ERROR_STOP=1 -f "$$f";
+             done;
+             echo "migrations complete"'
+    restart: "no"
+
+  mailhog:
+    # Captures every outbound email instead of delivering it. Open
+    # http://localhost:8025 to read the alerts.
+    runtime: ${DOCKER_RUNTIME:-runc}
+    image: mailhog/mailhog:v1.0.1
+    ports:
+      - "8025:8025"
+    logging:
+      # MailHog logs a line per connection; not interesting here.
+      driver: none
+
+  ingest:
+    runtime: ${DOCKER_RUNTIME:-runc}
+    build:
+      context: ../ingest
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      HB_INGEST_TOKEN: ${HB_TOKEN:-local-dev-token-not-for-production}
+      HB_DB_HOST: postgres
+      HB_DB_PORT: "5432"
+      HB_DB_NAME: hb
+      HB_DB_USER: hb
+      HB_DB_PASSWORD: hb-local-dev
+      HB_DB_SSLMODE: disable
+      HB_LOG_LEVEL: INFO
+      # Enable the interactive API docs locally only.
+      HB_DOCS_URL: /docs
+      HB_OPENAPI_URL: /openapi.json
+    ports:
+      - "8080:8000"
+    healthcheck:
+      test: ["CMD-SHELL",
+             "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  agent:
+    runtime: ${DOCKER_RUNTIME:-runc}
+    build:
+      context: ../agent
+    depends_on:
+      ingest:
+        condition: service_started
+    environment:
+      HB_SITE_ID: ${HB_SITE_ID:-calicut}
+      HB_INGEST_URL: http://ingest:8000/v1/heartbeat
+      HB_TOKEN: ${HB_TOKEN:-local-dev-token-not-for-production}
+      # 5s locally vs 60s in production.
+      HB_TICK_SECONDS: ${HB_TICK_SECONDS:-5}
+      HB_HTTP_TIMEOUT_S: ${HB_HTTP_TIMEOUT_S:-3}
+      HB_DISK_MOUNTS: ${HB_DISK_MOUNTS:-/}
+      HB_DEBUG_PAYLOAD: ${HB_DEBUG_PAYLOAD:-0}
+    # The agent must survive ingest being down without crashing; if this
+    # container ever exits, that is a bug worth seeing rather than
+    # papering over with a restart policy.
+    restart: "no"
+
+  watchdog:
+    runtime: ${DOCKER_RUNTIME:-runc}
+    build:
+      context: ../watchdog
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      # Loop mode: production runs this same code as a CronJob.
+      HB_WATCHDOG_LOOP: "1"
+      HB_WATCHDOG_INTERVAL_S: ${HB_WATCHDOG_INTERVAL_S:-5}
+      # 20s locally vs 300s in production -> a "3 minute outage" in 20s.
+      HB_GRACE_SECONDS: ${HB_GRACE_SECONDS:-20}
+      # 1/60 scale of the production 15m,1h,6h ladder.
+      HB_ESCALATION_LADDER: ${HB_ESCALATION_LADDER:-15s,60s,360s}
+      HB_THRESHOLD_CPU_PCT: ${HB_THRESHOLD_CPU_PCT:-90}
+      HB_THRESHOLD_MEM_PCT: ${HB_THRESHOLD_MEM_PCT:-90}
+      HB_THRESHOLD_VRAM_PCT: ${HB_THRESHOLD_VRAM_PCT:-90}
+      HB_THRESHOLD_DISK_PCT: ${HB_THRESHOLD_DISK_PCT:-90}
+      HB_DB_HOST: postgres
+      HB_DB_PORT: "5432"
+      HB_DB_NAME: hb
+      HB_DB_USER: hb
+      HB_DB_PASSWORD: hb-local-dev
+      HB_DB_SSLMODE: disable
+      # Fail fast when Postgres is stopped, so the DB-unreachable path
+      # is exercised inside one loop interval instead of hanging.
+      HB_DB_CONNECT_TIMEOUT_S: "3"
+      HB_NOTIFIER: smtp
+      HB_SMTP_HOST: mailhog
+      HB_SMTP_PORT: "1025"
+      HB_SMTP_MODE: plain
+      HB_MAIL_FROM: health-monitor@local.test
+      HB_MAIL_TO: oncall@local.test
+      HB_ALERT_SUBJECT_PREFIX: "[health-monitor]"
+      # Shorter than production's 15m so the DB-down path is observable.
+      HB_DB_ALERT_INTERVAL_S: ${HB_DB_ALERT_INTERVAL_S:-60}
+      HB_STATE_DIR: /var/lib/hb-watchdog
+      HB_PRUNE_ENABLED: "false"
+      HB_LOG_LEVEL: ${HB_LOG_LEVEL:-INFO}
+    volumes:
+      # Persists the DB-unreachable marker across watchdog restarts,
+      # which is what makes the "kill the watchdog mid-outage" and
+      # "stop Postgres" scenarios behave like the cluster (where this is
+      # a PVC).
+      - watchdog-state:/var/lib/hb-watchdog
+    restart: "no"
+
+volumes:
+  watchdog-state:

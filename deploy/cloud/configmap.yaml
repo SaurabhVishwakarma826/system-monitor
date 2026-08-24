@@ -1,0 +1,52 @@
+# Non-secret configuration for hb-ingest and hb-watchdog.
+#
+# Everything in here is safe to commit. The database password is NOT
+# here -- it lives in the hb-db Secret and reaches the pods via
+# secretKeyRef. Same for the ingest bearer token and SMTP password.
+#
+# Apply into whichever namespace you choose (see DEPLOYMENT.md):
+#   kubectl -n <namespace> apply -f configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hb-config
+  labels:
+    app.kubernetes.io/part-of: health-monitor
+data:
+  # ---- database (external host, not in-cluster) ----
+  # Confirmed reachable and answering on 2026-08-24. Note this is a LAN
+  # address: the namespace running these pods must be able to route to
+  # it, and it must not be blocked by a NetworkPolicy.
+  HB_DB_HOST: "192.168.1.124"
+  HB_DB_PORT: "5432"
+  HB_DB_NAME: "production_clone"
+  HB_DB_USER: "postgres"
+  # prefer = use TLS if the server offers it, plain otherwise. Set to
+  # "require" once the server has a certificate.
+  HB_DB_SSLMODE: "prefer"
+  HB_DB_CONNECT_TIMEOUT_S: "5"
+
+  # ---- watchdog timing ----
+  # 300s = five missed 60s beats. Chosen over 180s so a short flap on the
+  # Calicut consumer link does not page anyone.
+  HB_GRACE_SECONDS: "300"
+  HB_ESCALATION_LADDER: "15m,1h,6h"
+
+  # ---- DEGRADED thresholds (percent) ----
+  # GPU temperature is collected but is deliberately not a trigger.
+  HB_THRESHOLD_CPU_PCT: "90"
+  HB_THRESHOLD_MEM_PCT: "90"
+  HB_THRESHOLD_VRAM_PCT: "90"
+  HB_THRESHOLD_DISK_PCT: "90"
+
+  # ---- history retention ----
+  # ~1440 rows/site/day. 30 days = ~43k rows per site.
+  HB_PRUNE_ENABLED: "true"
+  HB_HISTORY_RETENTION_DAYS: "30"
+
+  # ---- alerting ----
+  HB_ALERT_SUBJECT_PREFIX: "[health-monitor]"
+  HB_DB_ALERT_INTERVAL_S: "900"
+  HB_STATE_DIR: "/var/lib/hb-watchdog"
+
+  HB_LOG_LEVEL: "INFO"
